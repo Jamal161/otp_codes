@@ -1,0 +1,438 @@
+
+2025_01_01_000000_create_users_table
+
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration {
+    public function up(): void
+    {
+        Schema::create('users', function (Blueprint $table) {
+            $table->id();
+            $table->string('name')->nullable();
+            $table->string('email')->nullable()->unique();
+            $table->string('mobile')->unique();
+            $table->timestamp('mobile_verified_at')->nullable();
+            $table->string('password');
+            $table->rememberToken();
+            $table->timestamps();
+        });
+    }
+
+    public function down(): void
+    {
+        Schema::dropIfExists('users');
+    }
+};
+
+
+2025_01_01_000001_create_otp_codes_table
+
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration {
+    public function up(): void
+    {
+        Schema::create('otp_codes', function (Blueprint $table) {
+            $table->id();
+            $table->string('mobile');
+            $table->string('code'); // store hashed? see notes
+            $table->string('type'); // e.g. 'registration' | 'password_reset'
+            $table->boolean('used')->default(false);
+            $table->timestamp('expired_at')->nullable();
+            $table->timestamps();
+
+            $table->index(['mobile', 'type']);
+        });
+    }
+
+    public function down(): void
+    {
+        Schema::dropIfExists('otp_codes');
+    }
+};
+
+
+php artisan migrate
+
+
+app/Models/User.php — extend default and allow mobile:
+
+<?php
+
+namespace App\Models;
+
+use Illuminate\Foundation\Auth\User as Authenticatable;
+use Illuminate\Notifications\Notifiable;
+use Illuminate\Support\Str;
+
+class User extends Authenticatable
+{
+    use Notifiable;
+
+    protected $fillable = [
+        'name', 'email', 'mobile', 'password'
+    ];
+
+    protected $hidden = [
+        'password', 'remember_token',
+    ];
+
+    protected $casts = [
+        'mobile_verified_at' => 'datetime',
+    ];
+}
+
+
+app/Models/OtpCode.php:
+
+<?php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Model;
+use Carbon\Carbon;
+
+class OtpCode extends Model
+{
+    protected $fillable = ['mobile','code','type','used','expired_at'];
+
+    protected $casts = [
+        'used' => 'boolean',
+        'expired_at' => 'datetime',
+    ];
+
+    public function isExpired(): bool
+    {
+        return $this->expired_at && $this->expired_at->isPast();
+    }
+}
+
+Create app/Services/SmsService.php:
+
+<?php
+
+namespace App\Services;
+
+use Twilio\Rest\Client;
+
+class SmsService
+{
+    protected Client $client;
+    protected string $from;
+
+    public function __construct()
+    {
+        $sid = config('services.twilio.sid');
+        $token = config('services.twilio.token');
+        $this->from = config('services.twilio.from');
+        $this->client = new Client($sid, $token);
+    }
+
+    public function send(string $to, string $message): void
+    {
+        // expect $to in E.164 like +8801XXXXXXXXX
+        $this->client->messages->create($to, [
+            'from' => $this->from,
+            'body' => $message,
+        ]);
+    }
+}
+
+
+Add to config/services.php:
+
+'twilio' => [
+    'sid' => env('TWILIO_SID'),
+    'token' => env('TWILIO_AUTH_TOKEN'),
+    'from' => env('TWILIO_FROM'),
+],
+
+Create app/Http/Controllers/Auth/RegisterController.php:
+
+<?php
+
+namespace App\Http\Controllers\Auth;
+
+use App\Http\Controllers\Controller;
+use App\Models\User;
+use App\Models\OtpCode;
+use App\Services\SmsService;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Hash;
+use Carbon\Carbon;
+use Illuminate\Validation\ValidationException;
+
+class RegisterController extends Controller
+{
+    public function show()
+    {
+        return view('auth.register');
+    }
+
+    public function register(Request $request, SmsService $sms)
+    {
+        $data = $request->validate([
+            'name' => 'nullable|string|max:255',
+            'mobile' => 'required|string|unique:users,mobile',
+            'password' => 'required|string|min:6|confirmed',
+        ]);
+
+        // create user but UNVERIFIED: do not set mobile_verified_at yet
+        $user = User::create([
+            'name' => $data['name'] ?? null,
+            'mobile' => $data['mobile'],
+            'password' => Hash::make($data['password']),
+        ]);
+
+        // create and send OTP
+        $code = rand(100000, 999999);
+        $expires = Carbon::now()->addMinutes(10);
+
+        OtpCode::create([
+            'mobile' => $data['mobile'],
+            'code' => $code,
+            'type' => 'registration',
+            'expired_at' => $expires,
+            'used' => false,
+        ]);
+
+        $sms->send($data['mobile'], "Your verification code is: $code");
+
+        return redirect()->route('auth.verify.show')->with('mobile', $data['mobile']);
+    }
+}
+
+app/Http/Controllers/Auth/VerifyOtpController.php:
+
+<?php
+
+namespace App\Http\Controllers\Auth;
+
+use App\Http\Controllers\Controller;
+use App\Models\OtpCode;
+use App\Models\User;
+use Illuminate\Http\Request;
+use Carbon\Carbon;
+use Illuminate\Support\Facades\Auth;
+
+class VerifyOtpController extends Controller
+{
+    public function show()
+    {
+        $mobile = session('mobile') ?? request('mobile');
+        return view('auth.verify', compact('mobile'));
+    }
+
+    public function verify(Request $request)
+    {
+        $data = $request->validate([
+            'mobile' => 'required|string',
+            'code' => 'required|string',
+        ]);
+
+        $otp = OtpCode::where('mobile', $data['mobile'])
+            ->where('type', 'registration')
+            ->where('used', false)
+            ->orderByDesc('id')
+            ->first();
+
+        if (!$otp || $otp->code !== $data['code'] || $otp->isExpired()) {
+            throw ValidationException::withMessages(['code' => 'Invalid or expired OTP']);
+        }
+
+        // mark used and verify user
+        $otp->used = true;
+        $otp->save();
+
+        $user = User::where('mobile', $data['mobile'])->first();
+        if ($user) {
+            $user->mobile_verified_at = Carbon::now();
+            $user->save();
+            Auth::login($user);
+            return redirect()->route('home')->with('success','Mobile verified and logged in');
+        }
+
+        return redirect()->route('auth.register')->withErrors(['mobile'=>'No user found']);
+    }
+}
+
+Password reset flow: app/Http/Controllers/Auth/PasswordResetController.php:
+
+<?php
+
+namespace App\Http\Controllers\Auth;
+
+use App\Http\Controllers\Controller;
+use App\Models\OtpCode;
+use App\Models\User;
+use App\Services\SmsService;
+use Carbon\Carbon;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Hash;
+use Illuminate\Validation\ValidationException;
+
+class PasswordResetController extends Controller
+{
+    public function showRequest()
+    {
+        return view('auth.passwords.mobile');
+    }
+
+    public function sendOtp(Request $request, SmsService $sms)
+    {
+        $data = $request->validate(['mobile' => 'required|string']);
+        $user = User::where('mobile', $data['mobile'])->first();
+        if (!$user) {
+            throw ValidationException::withMessages(['mobile' => 'No user with that mobile']);
+        }
+
+        $code = rand(100000, 999999);
+        $expires = Carbon::now()->addMinutes(10);
+
+        OtpCode::create([
+            'mobile' => $data['mobile'],
+            'code' => $code,
+            'type' => 'password_reset',
+            'expired_at' => $expires,
+            'used' => false,
+        ]);
+
+        $sms->send($data['mobile'], "Your password reset code is: $code");
+
+        return redirect()->route('password.reset.verify.show')->with('mobile', $data['mobile']);
+    }
+
+    public function showVerify()
+    {
+        $mobile = session('mobile') ?? request('mobile');
+        return view('auth.passwords.verify', compact('mobile'));
+    }
+
+    public function verifyOtp(Request $request)
+    {
+        $data = $request->validate(['mobile' => 'required', 'code' => 'required']);
+
+        $otp = OtpCode::where('mobile', $data['mobile'])
+            ->where('type', 'password_reset')
+            ->where('used', false)
+            ->orderByDesc('id')
+            ->first();
+
+        if (!$otp || $otp->code !== $data['code'] || $otp->isExpired()) {
+            throw ValidationException::withMessages(['code' => 'Invalid or expired OTP']);
+        }
+
+        // mark used, allow redirect to reset form with token (we'll use mobile as identifier)
+        $otp->used = true;
+        $otp->save();
+
+        return redirect()->route('password.reset.form', ['mobile' => $data['mobile']]);
+    }
+
+    public function showResetForm(Request $request)
+    {
+        $mobile = $request->query('mobile');
+        return view('auth.passwords.reset', compact('mobile'));
+    }
+
+    public function reset(Request $request)
+    {
+        $data = $request->validate([
+            'mobile' => 'required',
+            'password' => 'required|confirmed|min:6',
+        ]);
+
+        $user = User::where('mobile', $data['mobile'])->firstOrFail();
+        $user->password = Hash::make($data['password']);
+        $user->save();
+
+        return redirect()->route('login')->with('success','Password updated. Please login.');
+    }
+}
+
+
+routes/web.php (add):
+
+use App\Http\Controllers\Auth\RegisterController;
+use App\Http\Controllers\Auth\VerifyOtpController;
+use App\Http\Controllers\Auth\PasswordResetController;
+
+Route::get('/', fn() => view('welcome'))->name('home');
+
+// Registration
+Route::get('register', [RegisterController::class,'show'])->name('register');
+Route::post('register', [RegisterController::class,'register'])->name('register.post');
+
+// OTP verify (registration)
+Route::get('verify', [VerifyOtpController::class,'show'])->name('auth.verify.show');
+Route::post('verify', [VerifyOtpController::class,'verify'])->name('auth.verify.post');
+
+// Password reset by mobile + OTP
+Route::get('password/mobile', [PasswordResetController::class,'showRequest'])->name('password.mobile');
+Route::post('password/mobile', [PasswordResetController::class,'sendOtp'])->name('password.mobile.send');
+
+Route::get('password/verify', [PasswordResetController::class,'showVerify'])->name('password.reset.verify.show');
+Route::post('password/verify', [PasswordResetController::class,'verifyOtp'])->name('password.reset.verify');
+
+Route::get('password/reset', [PasswordResetController::class,'showResetForm'])->name('password.reset.form');
+Route::post('password/reset', [PasswordResetController::class,'reset'])->name('password.reset.perform');
+
+
+resources/views/auth/register.blade.php:
+
+<form method="POST" action="{{ route('register.post') }}">
+    @csrf
+    <input name="name" placeholder="Name" value="{{ old('name') }}">
+    <input name="mobile" placeholder="Mobile (E.164)" value="{{ old('mobile') }}" required>
+    <input name="password" type="password" placeholder="Password" required>
+    <input name="password_confirmation" type="password" placeholder="Confirm" required>
+    <button type="submit">Register & Send OTP</button>
+</form>
+
+
+resources/views/auth/verify.blade.php:
+
+<form method="POST" action="{{ route('auth.verify.post') }}">
+    @csrf
+    <input name="mobile" value="{{ session('mobile') ?? $mobile }}" readonly>
+    <input name="code" placeholder="Enter OTP" required>
+    <button type="submit">Verify</button>
+</form>
+
+resources/views/auth/passwords/mobile.blade.php:
+
+<form method="POST" action="{{ route('password.mobile.send') }}">
+    @csrf
+    <input name="mobile" placeholder="Your mobile" required>
+    <button type="submit">Send Reset OTP</button>
+</form>
+
+resources/views/auth/passwords/verify.blade.php:
+
+<form method="POST" action="{{ route('password.reset.verify') }}">
+    @csrf
+    <input name="mobile" value="{{ session('mobile') ?? $mobile }}" readonly>
+    <input name="code" placeholder="OTP" required>
+    <button type="submit">Verify OTP</button>
+</form>
+
+resources/views/auth/passwords/reset.blade.php:
+
+<form method="POST" action="{{ route('password.reset.perform') }}">
+    @csrf
+    <input name="mobile" value="{{ $mobile }}" readonly>
+    <input name="password" type="password" placeholder="New password" required>
+    <input name="password_confirmation" type="password" placeholder="Confirm" required>
+    <button type="submit">Reset Password</button>
+</form>
+
+
+
